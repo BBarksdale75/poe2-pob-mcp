@@ -10,3 +10,4 @@ __pycache__/
 # Generated test output
 tests/*.out.txt
 tests/*.out.json
+poe2-BuildFile/

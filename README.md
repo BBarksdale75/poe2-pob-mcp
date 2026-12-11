@@ -200,6 +200,8 @@ bridge/PoBMCP/Account.lua  Path of Exile login and character import
 bridge/PoBMCP/GameExport.lua build_export_game: the open build as Build Planner data
 bridge/PoBMCP/Analysis.lua build_simulate, affix_rank, anoint_rank, build_issues, ailment_stats, tree_allocate, snapshots, edit batches, import/export
 host/pob_mcp/              MCP server (Python, mcp SDK 2.x)
+tools/build_planner_to_pob.py  Build Planner *.build files (or a zip of them) -> one PoB build XML, a loadout per file;
+                               --repath fits a plan made on an older tree onto a newer one (needs `pip install lupa`)
 tests/                     drivers and live tests (see below)
 ```
 
