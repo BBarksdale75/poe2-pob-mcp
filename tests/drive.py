@@ -1,6 +1,6 @@
 """Drive the bridge directly: python tests/drive.py <cmd> ['<json args>'].
 
-Uses the same client as the MCP host (token, framing, error codes). Auto-launch is off."""
+Uses the same client as the MCP host (challenge-response framing, error codes). Auto-launch is off."""
 
 import json
 import os

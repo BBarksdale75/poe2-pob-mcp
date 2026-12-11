@@ -37,13 +37,18 @@ local function capList(list, max, what)
 end
 
 -- Build names become file names: keep them inside the build folder and away from Windows device names
-local RESERVED_NAMES = { CON = true, PRN = true, AUX = true, NUL = true }
-for i = 1, 9 do RESERVED_NAMES["COM" .. i] = true; RESERVED_NAMES["LPT" .. i] = true end
+local RESERVED_NAMES = { CON = true, PRN = true, AUX = true, NUL = true, ["CONIN$"] = true, ["CONOUT$"] = true }
+for i = 0, 9 do RESERVED_NAMES["COM" .. i] = true; RESERVED_NAMES["LPT" .. i] = true end
+for _, suffix in ipairs({ "¹", "²", "³" }) do
+	RESERVED_NAMES["COM" .. suffix] = true
+	RESERVED_NAMES["LPT" .. suffix] = true
+end
 local function safeBuildName(name)
 	name = tostring(name or ""):gsub("[%c\\/:%*%?\"<>|]", "_"):gsub("^[%s%.]+", ""):gsub("[%s%.]+$", "")
 	if name == "" then Fail("BAD_ARGS", "the build name is empty") end
 	if #name > 100 then Fail("BAD_ARGS", "the build name is too long (max 100 characters)") end
-	if RESERVED_NAMES[name:upper():match("^([^%.]*)")] then Fail("BAD_ARGS", "'" .. name .. "' is a reserved Windows device name") end
+	local device = name:match("^([^%.]*)"):gsub("[%s%.]+$", ""):upper()
+	if RESERVED_NAMES[device] then Fail("BAD_ARGS", "'" .. name .. "' is a reserved Windows device name") end
 	return name
 end
 
@@ -372,7 +377,7 @@ function api.build_notes(args)
 		local build = currentBuild()
 		local edit = build.notesTab and build.notesTab.controls and build.notesTab.controls.edit
 		res.build = build.buildName
-		res.source = build.importLink and ("imported from " .. build.importLink)
+		res.source = build.importLink and ("link recorded in the build file (unverified): " .. build.importLink)
 			or (build.dbFileName and ("saved build file " .. build.dbFileName)) or "unsaved build open in PoB"
 		res.notes = edit and edit.buf or ""
 	end
@@ -458,7 +463,17 @@ function api.build_save(args)
 	local build = currentBuild()
 	if args.saveAs then
 		local name = safeBuildName(args.saveAs)
-		build.dbFileName = launch.main.buildPath .. name .. ".xml"
+		local target = launch.main.buildPath .. name .. ".xml"
+		local current = tostring(build.dbFileName or ""):gsub("\\", "/"):lower()
+		local normalizedTarget = target:gsub("\\", "/"):lower()
+		if current ~= normalizedTarget then
+			local existing = io.open(target, "r")
+			if existing then
+				existing:close()
+				if args.overwrite ~= true then Fail("FILE_EXISTS", "a build already exists at " .. target .. "; pass overwrite=true to replace it") end
+			end
+		end
+		build.dbFileName = target
 		build.buildName = name
 	elseif not build.dbFileName then
 		Fail("BAD_ARGS", "this build has never been saved; pass saveAs=<name>")
@@ -518,6 +533,11 @@ local function skillGroups(build)
 			enabled = group.enabled,
 			includeInFullDPS = group.includeInFullDPS or false,
 			isMain = index == build.mainSocketGroup,
+			weaponSets = {
+				[1] = group.set1 ~= false,
+				[2] = group.set2 ~= false,
+				[3] = group.set3 ~= false,
+			},
 			gems = gems,
 		})
 	end
@@ -552,7 +572,8 @@ function api.build_summary()
 		skills = setNames(build.skillsTab.skillSetOrderList, build.skillsTab.skillSets, build.skillsTab.activeSkillSetId),
 		config = setNames(build.configTab.configSetOrderList, build.configTab.configSets, build.configTab.activeConfigSetId),
 	}
-	local pointsUsed, ascUsed = build.spec:CountAllocNodes()
+	local pointsUsed, ascUsed, _, _, weaponSet1, weaponSet2, weaponSet3 = build.spec:CountAllocNodes()
+	res.weaponSetPoints = { [1] = weaponSet1, [2] = weaponSet2, [3] = weaponSet3 }
 	res.passivePoints = { used = pointsUsed, ascendancyUsed = ascUsed }
 	return res
 end
@@ -703,10 +724,11 @@ function api.tree_get()
 		end
 	end
 	t_sort(keystones); t_sort(notables); t_sort(ascendancy)
-	local used, ascUsed = spec:CountAllocNodes()
+	local used, ascUsed, _, _, weaponSet1, weaponSet2, weaponSet3 = spec:CountAllocNodes()
 	return {
 		class = spec.curClassName, ascendancy = spec.curAscendClassName, treeVersion = spec.treeVersion,
 		allocatedNodes = count, pointsUsed = used, ascendancyPointsUsed = ascUsed,
+		weaponSetPoints = { [1] = weaponSet1, [2] = weaponSet2, [3] = weaponSet3 },
 		keystones = keystones, notables = notables, ascendancyNodes = ascendancy, jewelSockets = sockets,
 	}
 end
@@ -1083,11 +1105,13 @@ function api.items_equipped(args)
 			if item then
 				local s = itemSummary(item, args.full)
 				s.slot = slot.slotName
+				s.weaponSet = slot.weaponSet
 				t_insert(res, s)
 			end
 		end
 	end
-	return { itemSet = itemsTab.activeItemSet and itemsTab.activeItemSet.title or "Default", items = res }
+	return { itemSet = itemsTab.activeItemSet and itemsTab.activeItemSet.title or "Default",
+		weaponSet = itemsTab.activeItemSet and itemsTab.activeItemSet.weaponSet or 1, items = res }
 end
 
 -- Split pasted text into individual item texts.
@@ -1112,7 +1136,7 @@ end
 local function parseItems(text)
 	local items, errors = {}, {}
 	for index, raw in ipairs(splitItems(text or "")) do
-		local ok, item = pcall(new, "Item", raw)
+		local ok, item = pcall(function() return new("Item"):Item(raw) end)
 		if ok and item and item.base then
 			t_insert(items, item)
 		else

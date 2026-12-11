@@ -325,7 +325,7 @@ function api.affix_rank(args)
 		slotName = slotName or "Amulet"
 	end
 	local raw = baseItem and baseItem:BuildRaw() or "Rarity: RARE\nProbe Carrier\nCrimson Amulet"
-	local carrier = new("Item", raw)
+	local carrier = new("Item"):Item(raw)
 	if not carrier.base then Fail("INTERNAL", "could not rebuild the item in " .. slotName) end
 	local baseUnsupported = #(h.unsupportedLines(carrier) or {})
 
@@ -356,7 +356,7 @@ function api.affix_rank(args)
 		while idx <= #probes and GetTime() - started < FRAME_BUDGET_MS do
 			local p = probes[idx]
 			idx = idx + 1
-			local item = new("Item", raw .. "\n" .. p.line)
+			local item = new("Item"):Item(raw .. "\n" .. p.line)
 			if not item.base or #(h.unsupportedLines(item) or {}) > baseUnsupported then
 				t_insert(results.unrecognised, p.label)
 			else
@@ -441,6 +441,14 @@ end
 function api.tree_allocate(args)
 	local build = currentBuild()
 	local spec = build.spec
+	local previousAllocMode = spec.allocMode
+	if args.weaponSet ~= nil then
+		local weaponSet = math.floor(h.clampNumber(args.weaponSet, 1, 3, "weaponSet"))
+		if weaponSet > build.itemsTab:GetWeaponSetCount() then
+			Fail("BAD_ARGS", "weapon set " .. weaponSet .. " is not available in this build")
+		end
+		spec.allocMode = weaponSet
+	end
 	local targets, alreadyAllocated = {}, {}
 	for _, ref in ipairs(h.capList(args.nodes or {}, 200, "nodes")) do
 		local node = h.resolveNode(spec, ref)
@@ -475,6 +483,7 @@ function api.tree_allocate(args)
 		pointsSavedBySharingPaths = (naiveUsed - startUsed) - (used - startUsed),
 	}
 	if #order == 0 then
+		spec.allocMode = previousAllocMode
 		spec.modFlag = specFlag
 		return res
 	end
@@ -485,6 +494,7 @@ function api.tree_allocate(args)
 		local newNodes = {}
 		for id, node in pairs(spec.allocNodes) do newNodes[id] = spec.hashOverrides[id] or node end
 		spec:RestoreUndoState(undoState)
+		spec.allocMode = previousAllocMode
 		spec.modFlag = specFlag
 		local override = { addNodes = {} }
 		for id, node in pairs(newNodes) do
@@ -496,6 +506,7 @@ function api.tree_allocate(args)
 		res.changes = diffPct(headlineOf(base, build.characterLevel), headlineOf(after, build.characterLevel))
 		return res
 	end
+	spec.allocMode = previousAllocMode
 	spec:AddUndoState()
 	h.reveal(build, args, "TREE")
 	local before = headline(build)
@@ -510,6 +521,10 @@ local function buildXml(build)
 	local xml = build:SaveDB("pob-mcp")
 	if not xml then Fail("INTERNAL", "PoB could not serialise the build") end
 	return xml
+end
+
+local function notesFreeXml(build)
+	return (buildXml(build):gsub("<Notes>.-</Notes>", ""))
 end
 
 -- Replace the open build's state with the given XML, keeping its file and name (like the Import tab's
@@ -811,7 +826,7 @@ local function validateBuildXml(xml)
 	Fail("BAD_ARGS", "not a Path of Building (PoE2) build: no <Build> element")
 end
 
-local function loadXmlAsNewBuild(xml, name)
+local function loadXmlAsNewBuild(xml, name, importLink)
 	validateBuildXml(xml)
 	launch.main:SetMode("BUILD", false, name, xml)
 	return Defer(function()
@@ -819,6 +834,7 @@ local function loadXmlAsNewBuild(xml, name)
 		if main.newMode or main.mode ~= "BUILD" then return false end
 		local b = main.modes.BUILD
 		if b.buildFlag or b.buildName ~= name then return false end
+		b.importLink = importLink
 		b.viewMode = "TREE"
 		return true, { loaded = name, build = api.state().build,
 			note = "The imported build is not saved yet; use build_save(saveAs=...) to keep it." }
@@ -859,7 +875,7 @@ function api.build_import(args)
 			if loading then return loading.fn() end
 			if state == "downloading" then return false end
 			if state == "failed" then Fail("DOWNLOAD_FAILED", s_format("%s: %s", site.label, tostring(payload))) end
-			loading = loadXmlAsNewBuild(decodeCode(payload), args.name or ("Imported from " .. site.label))
+			loading = loadXmlAsNewBuild(decodeCode(payload), args.name or ("Imported from " .. site.label), args.url)
 			return false
 		end, 60000)
 	end
@@ -868,8 +884,8 @@ end
 
 function api.build_export(args)
 	local build = currentBuild()
-	local xml = buildXml(build)
-	local res = { name = build.buildName }
+	local xml = notesFreeXml(build)
+	local res = { name = build.buildName, notesOmitted = true }
 	if args.format == "xml" then
 		res.xml = xml
 	else
@@ -960,7 +976,7 @@ function api.anoint_rank(args)
 			local key = node.modKey or ""
 			local cached = byModKey[key]
 			if not cached then
-				local copy = new("Item", raw)
+				local copy = new("Item"):Item(raw)
 				while #copy.enchantModLines > 0 do table.remove(copy.enchantModLines, 1) end
 				t_insert(copy.enchantModLines, 1, { enchant = true, line = "Allocates " .. node.dn })
 				copy:BuildAndParseRaw()

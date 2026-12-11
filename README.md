@@ -12,13 +12,19 @@ You can ask things like "path to Refocus", "import the character I last played",
 I look for at act 3?". Changes appear in the PoB window right away, and Ctrl+Z in PoB undoes them.
 
 ```
-Claude ──stdio/MCP──▶ poe2-pob-mcp host (Python) ──127.0.0.1:49100, JSON lines + token──▶ bridge inside PoB
+Claude ──stdio/MCP──▶ poe2-pob-mcp host (Python) ──127.0.0.1:49100, JSON lines + challenge-response──▶ bridge inside PoB
 ```
 
 - **Bridge:** a small Lua add-on that runs inside the PoB GUI. It loads PoB's own `Launch.lua` unchanged and adds a localhost-only server. All calculations are PoB's own.
 - **Host:** a Python MCP server that Claude starts. It forwards each tool call to the bridge.
 
-Tested with Path of Building Community (PoE2) **0.23.1** on Windows 10.
+Tested with Path of Building Community (PoE2) **0.25.0** on Windows 11.
+
+> [!NOTE]
+> **1.0 tree and the in-game Build Planner:** PoB 0.25.0's `1_0` tree data has no game passive ids (each node's
+> `stringId` is its display name), so `build_export_game` refuses to write passives for a `1_0` tree
+> (`UNSUPPORTED_TREE`). Skills and gear still export (`parts=["skills","gear"]`). This resolves once a PoB update
+> ships the game's passive ids for 1.0.
 
 ## Requirements
 
@@ -65,6 +71,9 @@ Tested with Path of Building Community (PoE2) **0.23.1** on Windows 10.
      }
    }
    ```
+
+   For **omp**, this repo's `.omp/mcp.json` registers the server for sessions started in the repo folder (edit its
+   `command` path if you cloned elsewhere).
 
 4. **Start PoB with the "Path of Building (PoE2) + Claude" shortcut,** then restart Claude Code so it picks up the server.
 
@@ -156,9 +165,9 @@ Log: `%APPDATA%\pob-mcp\bridge.log`. Snapshots: `%APPDATA%\pob-mcp\snapshots\`.
 ## Security
 
 - **Localhost only.** The bridge listens on `127.0.0.1`.
-- **Every request must carry the token** from `%APPDATA%\pob-mcp\token` (256 random bits, readable only by your Windows account, SYSTEM and administrators). A connection that sends anything else is closed. This keeps other programs and web pages from driving PoB.
+- **Mutual challenge-response authentication.** The host and bridge prove they share the 256-bit token from `%APPDATA%\pob-mcp\token` with HMAC-SHA256 challenges. The token itself never crosses the socket, and the host does not send a request until it verifies the bridge's response.
 - **Unauthenticated connections can't do anything to PoB.** They're checked in the bridge's network thread before anything reaches PoB:
-  - 64 KB without the token, or 10 s without authenticating, and the connection is closed.
+  - 64 KB before completing authentication, or 10 s without authenticating, and the connection is closed.
   - At most 32 connections; the oldest unauthenticated one is dropped first.
   - Lines are limited to 32 MB, and JSON to 64 levels of nesting.
   - A watchdog restarts the server if it ever stops.
@@ -177,16 +186,9 @@ Log: `%APPDATA%\pob-mcp\bridge.log`. Snapshots: `%APPDATA%\pob-mcp\snapshots\`.
   - **Only `build_notes` returns them.** Before Claude sees anything, it asks *you* directly in Claude Code (MCP elicitation), naming the build and where it came from. The question doesn't pass through Claude, so injected text can't answer it.
   - **Fails closed:** if you decline, don't tick the box, or the client can't show the prompt, nothing is shared. You can still read the notes in PoB's Notes tab.
   - **Shared notes are labelled as untrusted text,** to be reported, not followed.
-- **Known limitation:** on a shared Windows machine, another *user account* that binds port 49100 before PoB starts would receive the host's token. Programs running as you can read the token file anyway, so this only matters across accounts.
+
 - **Tested:** `tests\security\attack.py` covers protocol abuse, connection floods, oversized and nested input, path traversal, link SSRF, bad XML and extreme arguments. It runs against a test PoB only.
 
-## Workarounds for PoB bugs
-
-Path of Building 0.23.1 has two bugs that the bridge works around:
-- **Expired login crash.** An expired Path of Exile login crashes PoB's character download (`PoEAPI.lua:188`). The bridge checks the login first and asks you to sign in again instead.
-- **Stuck rate limiter.** That crash leaves PoB's request limiter blocking character lists until 2031. The bridge clears the stale entry.
-
-Both are fixed in PoB's `dev` branch but not yet in a release. The workarounds do no harm on a fixed PoB; remove them once a release with the fixes is the oldest one supported.
 
 ## Development
 
@@ -196,7 +198,6 @@ bridge/PoBMCP/Bridge.lua   server (PoB subscript), protocol, deferred replies   
 bridge/PoBMCP/Api.lua      core commands (state, builds, stats, tree, skills, items, config)
 bridge/PoBMCP/Account.lua  Path of Exile login and character import
 bridge/PoBMCP/GameExport.lua build_export_game: the open build as Build Planner data
-bridge/PoBMCP/PassiveIds.lua passive node -> game id table, generated by tools/gen_passive_ids.py
 bridge/PoBMCP/Analysis.lua build_simulate, affix_rank, anoint_rank, build_issues, ailment_stats, tree_allocate, snapshots, edit batches, import/export
 host/pob_mcp/              MCP server (Python, mcp SDK 2.x)
 tests/                     drivers and live tests (see below)

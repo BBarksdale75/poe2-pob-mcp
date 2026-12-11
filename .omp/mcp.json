@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pob": {
+      "command": "C:/Users/tazeh/Documents/OMPProjects/POE2-Builder/host/.venv/Scripts/pob-mcp.exe",
+      "args": []
+    }
+  }
+}

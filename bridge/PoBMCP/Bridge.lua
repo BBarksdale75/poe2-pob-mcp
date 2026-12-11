@@ -10,11 +10,12 @@
 --     deferred result; the subscript polls PoBMCP_Poll(key) until it is ready.
 --
 -- Protocol: one JSON object per line, both directions.
---   request  {"id": any, "token": "...", "cmd": "name", "args": {...}}
+--   request  {"id": any, "cmd": "name", "args": {...}}
 --   response {"id": any, "ok": true, "result": ...} | {"id": any, "ok": false, "error": "...", "code": "..."}
--- A line that is not valid JSON or carries the wrong token closes the connection.
+-- Connections authenticate with a fresh nonce and HMAC-SHA256 challenge-response; the token never crosses the socket.
 
 local dkjson = require("dkjson")
+local sha = require("sha2")
 
 local M = {}
 
@@ -22,7 +23,7 @@ local M = {}
 local PORT = tonumber(os.getenv("POB_MCP_PORT") or "") or 49100
 local DEFER_TIMEOUT_MS = 60000
 local MAX_LINE = 32 * 1024 * 1024     -- longest request line (build XML imports can be a few MB)
-local MAX_UNAUTH_BYTES = 64 * 1024    -- bytes a connection may send before the token must have appeared
+local MAX_UNAUTH_BYTES = 64 * 1024    -- maximum bytes a connection may send before completing authentication
 local MAX_CLIENTS = 32                -- simultaneous connections (Windows select() limit is 64)
 
 local scriptDir
@@ -117,6 +118,25 @@ local function settle(id, ok, res)
 end
 
 -- Main thread, called from the subscript via launch:OnSubCall
+local function constantTimeEqual(a, b)
+	if type(a) ~= "string" or type(b) ~= "string" then return false end
+	local diff = #a == #b and 0 or 1
+	local n = math.max(#a, #b)
+	for i = 1, n do
+		diff = diff + ((a:byte(i) or 0) ~= (b:byte(i) or 0) and 1 or 0)
+	end
+	return diff == 0
+end
+
+function PoBMCP_Authenticate(serverNonce, clientNonce, clientMac)
+	if type(serverNonce) ~= "string" or not serverNonce:match("^[0-9a-f]+$") or #serverNonce ~= 64
+		or type(clientNonce) ~= "string" or not clientNonce:match("^[0-9a-f]+$") or #clientNonce ~= 32
+		or type(clientMac) ~= "string" or #clientMac ~= 64 then return CLOSE end
+	local expected = sha.hmac(sha.sha256, token, "client|" .. serverNonce .. "|" .. clientNonce)
+	if not constantTimeEqual(expected, clientMac) then return CLOSE end
+	return sha.hmac(sha.sha256, token, "server|" .. serverNonce .. "|" .. clientNonce)
+end
+
 function PoBMCP_Handle(line)
 	-- Never let malformed input raise here: an error in this sub-call would kill the server thread
 	local decoded, req = pcall(dkjson.decode, line)
@@ -126,10 +146,7 @@ function PoBMCP_Handle(line)
 		log("rejected non-JSON request line")
 		return CLOSE
 	end
-	if req.token ~= token then
-		log("rejected request with bad token (cmd=%s)", tostring(req.cmd))
-		return CLOSE
-	end
+
 	if req.cmd == "reload" then
 		local ok, res = runHandler(req.id, loadApi)
 		if ok then
@@ -181,6 +198,12 @@ end
 
 local serverScript = [[
 local port, closeMark, waitMark, deferPrefix, traceFile, token, maxLine, maxUnauth, maxClients = ...
+local sha = require("sha2")
+local nonceCounter = 0
+local function serverNonce()
+	nonceCounter = nonceCounter + 1
+	return sha.sha256(token .. "|" .. tostring(nonceCounter) .. "|" .. tostring(os.clock()) .. "|" .. tostring({}))
+end
 maxLine, maxUnauth, maxClients = tonumber(maxLine), tonumber(maxUnauth), tonumber(maxClients)
 local socket = require("socket")
 local trace = function() end
@@ -211,9 +234,7 @@ local function nestingOk(line)
 end
 
 local function handleLine(client, line)
-	-- Cheap gate before anything reaches PoB's main thread: the line must carry the token (the main
-	-- thread then checks it exactly) and must not be absurdly nested.
-	if not line:find(token, 1, true) then trace("no token: closing") return false end
+	-- Authenticated requests are checked for nesting before reaching PoB's main thread.
 	if not nestingOk(line) then trace("too deeply nested: closing") return false end
 	local res = PoBMCP_Handle(line)
 	trace("handled -> " .. tostring(type(res) == "string" and res:sub(1, 40)))
@@ -236,7 +257,7 @@ end
 
 local function run()
 	local server = assert(socket.tcp4())
-	server:setoption("reuseaddr", true)
+	server:setoption("reuseaddr", false)
 	assert(server:bind("127.0.0.1", port))
 	assert(server:listen(8))
 	local clients = {} -- list of { sock = <socket>, partial = <string|nil> }
@@ -278,7 +299,13 @@ local function run()
 					else
 						client:settimeout(0)
 						client:setoption("tcp-nodelay", true)
-						clients[#clients + 1] = { sock = client, since = socket.gettime() }
+						local nonce = serverNonce()
+						local sent = client:send("CHALLENGE " .. nonce .. "\n")
+						if sent then
+							clients[#clients + 1] = { sock = client, since = socket.gettime(), serverNonce = nonce }
+						else
+							client:close()
+						end
 					end
 				end
 			else
@@ -292,13 +319,27 @@ local function run()
 						if line then
 							entry.partial = nil
 							trace("recv " .. #line)
-							keep = handleLine(s, line)
-							if keep then entry.authed = true end
+							if not entry.authed then
+								local clientNonce, mac = line:match("^CLIENT ([0-9a-f]+) ([0-9a-f]+)$")
+								if not clientNonce or #line > maxUnauth then
+									keep = false
+								else
+									local result = PoBMCP_Authenticate(entry.serverNonce, clientNonce, mac)
+									if type(result) == "string" and #result == 64 and result:match("^[0-9a-f]+$") then
+										keep = s:send("SERVER " .. result .. "\n") ~= nil
+										entry.authed = keep
+									else
+										keep = false
+									end
+								end
+							else
+								keep = handleLine(s, line)
+							end
 						elseif recvErr == "timeout" then
 							entry.partial = partial
 							-- Bound memory per connection: unauthenticated data is cut off early, everything at maxLine
 							local n = partial and #partial or 0
-							if n > maxLine or (n > maxUnauth and not partial:find(token, 1, true)) then
+							if n > maxLine or (not entry.authed and n > maxUnauth) then
 								trace("line too long (" .. n .. " bytes): closing")
 								keep = false
 							end
@@ -323,7 +364,7 @@ return "server stopped: " .. tostring(err)
 
 local function startServer()
 	local traceFile = os.getenv("POB_MCP_DEBUG") == "1" and (dataDir .. "/bridge-trace.log") or ""
-	local id = LaunchSubScript(serverScript, "PoBMCP_Handle,PoBMCP_Poll", "ConPrintf", PORT, CLOSE, WAIT, DEFER_PREFIX,
+	local id = LaunchSubScript(serverScript, "PoBMCP_Handle,PoBMCP_Poll,PoBMCP_Authenticate", "ConPrintf", PORT, CLOSE, WAIT, DEFER_PREFIX,
 		traceFile, token, MAX_LINE, MAX_UNAUTH_BYTES, MAX_CLIENTS)
 	if not id then
 		log("LaunchSubScript failed")
@@ -352,6 +393,18 @@ function M.Install(dir)
 	M.debug = os.getenv("POB_MCP_DEBUG") == "1"
 	M.entropySeed = token -- secret randomness for the PoE login's PKCE values (never sent anywhere)
 	api = loadApi()
+
+	-- PoB's launch:OnSubError ignores errors in custom subscripts; report the server thread's own errors
+	-- and restart it, so a failure (e.g. a module the thread requires) is visible in bridge.log
+	local origOnSubError = launch.OnSubError
+	function launch:OnSubError(id, errMsg)
+		if id ~= nil and id == serverId then
+			log("server thread error: %s; restarting in 5s", tostring(errMsg))
+			serverId = nil
+			restartAt = GetTime() + 5000
+		end
+		return origOnSubError(self, id, errMsg)
+	end
 
 	local origOnFrame = launch.OnFrame
 	local nextWatch = 0

@@ -44,10 +44,18 @@ def setup_build():
     with open(os.path.join(FIXTURES, "planned_gear.txt"), encoding="utf-8") as f:
         c.call("item_add", {"text": f.read()})
     c.call("tree_path_to", {"node": "Heavy Buffer"})
-    # Put Heavy Buffer (27491) on weapon set 2; no tool sets weapon-set passives, so edit the XML
     xml = c.call("build_export", {"format": "xml"})["xml"]
-    xml = xml.replace("<Sockets", '<WeaponSet2 nodes="27491"/><Sockets', 1)
+    # PoB 0.25.0's 1_0 tree has no PassiveSkills ids (stringId is the node name): exporting it must fail clearly
     c.call("build_import", {"xml": xml, "name": "planner test", "onUnsaved": "discard"})
+    # Put Heavy Buffer (27491) on weapon set 2; no tool sets weapon-set passives, so edit the XML. The checks
+    # below run on the 0_5 tree, whose data carries the game's passive ids.
+    xml = xml.replace("<Sockets", '<WeaponSet2 nodes="27491"/><Sockets', 1)
+    xml = re.sub(r'treeVersion="[^"]*"', 'treeVersion="0_5"', xml)
+    return xml
+
+
+def import_xml(xml):
+    BridgeClient().call("build_import", {"xml": xml, "name": "planner test", "onUnsaved": "discard"})
 
 
 def setup_stages(second_title):
@@ -111,7 +119,7 @@ def valid_build(data):
         if isinstance(p, dict):
             if not isinstance(p.get("id"), str) or set(p) - {"id", "level_interval", "weapon_set", "additional_text"}:
                 return False
-            if "weapon_set" in p and p["weapon_set"] not in (0, 1, 2):
+            if "weapon_set" in p and p["weapon_set"] not in (1, 2, 3):
                 return False
         elif not isinstance(p, str):
             return False
@@ -126,7 +134,13 @@ def valid_build(data):
 
 
 async def main():
-    setup_build()
+    xml = setup_build()
+    is_err, _, text = await tool("build_export_game", {"name": "tree 1_0"})
+    check("a 1_0 tree without passive ids fails with UNSUPPORTED_TREE", is_err and "UNSUPPORTED_TREE" in text, text[:200])
+    is_err, _, text = await tool("build_export_game", {"name": "tree 1_0", "parts": ["skills", "gear"]})
+    check("a 1_0 tree exports without passives", not is_err and (OUT / "tree 1_0.build").exists(), text[:200])
+    (OUT / "tree 1_0.build").unlink(missing_ok=True)
+    import_xml(xml)
 
     is_err, res, text = await tool("build_export_game", {"author": "tester", "description": "Test <b>{build}"})
     check("export succeeds", not is_err, text[:300])

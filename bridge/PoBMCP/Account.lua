@@ -28,7 +28,7 @@ local auth = bridge.auth
 local function poeApi()
 	local main = launch.main
 	if not main.api then
-		main.api = new("PoEAPI", main.lastToken, main.lastRefreshToken, main.tokenExpiry)
+		main.api = new("PoEAPI"):PoEAPI(main.lastToken, main.lastRefreshToken, main.tokenExpiry)
 	end
 	return main.api
 end
@@ -212,54 +212,6 @@ local function requireAuth()
 	end
 end
 
--- Refresh an expired access token before any API request. PoB 0.23.1's PoEAPI:DownloadWithRateLimit crashes
--- ("attempt to index local 'response'", PoEAPI.lua:188) when the refresh fails, because DownloadWithRefresh then
--- calls back with a nil response. Validating first means a dead refresh token becomes AUTH_REQUIRED instead.
--- Returns a step function for Defer: nil while waiting, true when the token is usable; raises AUTH_REQUIRED.
--- After the crash above, PoB's rate limiter is left with a recorded request but no limits parsed, and its
--- NextRequestTime then blocks that policy until 2031 ("waiting for the first response"). If no request is in
--- flight and no limits were ever learned, the entry can only be such a leftover: clear it.
-local POE_POLICIES = { "character-list-request-limit-poe2", "character-request-limit-poe2" }
-local function unstickRateLimiter(a)
-	local rl = a.rateLimiter
-	if not rl then return end
-	for _, policy in ipairs(POE_POLICIES) do
-		local history = rl.requestHistory and rl.requestHistory[policy]
-		local pending = rl.pendingRequests and rl.pendingRequests[policy]
-		if rl.policies and rl.policies[policy] == nil and history and #(history.timestamps or {}) > 0
-			and (not pending or #pending == 0) then
-			rl.requestHistory[policy] = nil
-			log("cleared stale rate-limiter state for %s", policy)
-		end
-	end
-end
-
-local function authValidator()
-	local state = "start"
-	return function()
-		if state == "start" then
-			state = "waiting"
-			local a = poeApi()
-			unstickRateLimiter(a)
-			a:ValidateAuth(function(valid, updateSettings)
-				if not valid then
-					a:ResetDetails()
-					state = "invalid"
-				else
-					if updateSettings then a:UpdateMain() end
-					state = "ok"
-				end
-			end)
-		end
-		if state == "invalid" then
-			syncImportTab("AUTHENTICATION", "^xFFFF77Not authenticated")
-			Fail("AUTH_REQUIRED", "The stored Path of Exile login has expired and could not be refreshed. Call "
-				.. "account_authorize (PoB opens the login page in the user's browser), ask the user to authorize, and retry.")
-		end
-		return state == "ok" or nil
-	end
-end
-
 -- Every plain field GGG sends per character (name, class, level, league, current, experience, ...),
 -- plus a flag for nested tables (the list endpoint doesn't send equipment/passives; those need character_import)
 local function charSummary(c)
@@ -278,11 +230,9 @@ end
 -- Fetch the character list through the Import tab; resolves to the list (or fails with PoB's status text)
 local function fetchCharacterList(build, onDone)
 	local importTab = build.importTab
-	local validate = authValidator()
 	local requested = false
 	return Defer(function()
 		if not requested then
-			if not validate() then return false end
 			requested = true
 			importTab:DownloadCharacterList()
 		end
@@ -374,15 +324,12 @@ function api.character_import(args)
 	local stage = target == "new" and "newbuild" or "prepare"
 	local downloaded, importError, charEntry, before
 	local listRequested = false
-	local validate = authValidator()
-
 	local newBuildRequested = false
 
 	return Defer(function()
 		local main = launch.main
-		if not validate() then return false end
 		if stage == "newbuild" then
-			-- Only switch builds once the login is known to be usable
+			-- Switch builds before the requested import starts
 			if not newBuildRequested then
 				newBuildRequested = true
 				main:SetMode("BUILD", false, args.name)

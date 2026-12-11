@@ -30,6 +30,12 @@ if (-not (Test-Path $tokenFile)) {
 	[System.IO.File]::WriteAllText($tokenFile, $token)
 	Write-Host "Created token: $tokenFile"
 }
+# Only the current user, SYSTEM and Administrators may read the token. icacls edits just the DACL
+# (Set-Acl with a Get-Acl object also rewrites the SACL, which needs SeSecurityPrivilege).
+$currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $tokenFile /reset | Out-Null
+icacls $tokenFile /inheritance:r /grant:r "*${currentSid}:F" "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "setting the token file's permissions failed" }
 
 # 2. Bridge files
 $defaultDir = Join-Path $env:APPDATA "Path of Building Community (PoE2)"

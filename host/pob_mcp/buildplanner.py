@@ -62,7 +62,13 @@ def file_stem(name: str) -> str:
     the ends, and not a reserved Windows device name."""
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", name).strip().strip(".").strip()
     stem = stem[:MAX_STEM].rstrip(". ") or "Unnamed"
-    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)", stem):
+    device = stem.split(".", 1)[0].rstrip(" .").casefold()
+    reserved = {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    reserved.update(f"com{i}" for i in range(10))
+    reserved.update(f"lpt{i}" for i in range(10))
+    reserved.update(f"com{suffix}" for suffix in "¹²³")
+    reserved.update(f"lpt{suffix}" for suffix in "¹²³")
+    if device in reserved:
         stem = "_" + stem
     return stem
 

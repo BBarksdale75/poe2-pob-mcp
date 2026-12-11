@@ -9,13 +9,14 @@
 
 return function(api, h)
 
-local Fail, bridge, currentBuild = h.Fail, h.bridge, h.currentBuild
+local Fail, currentBuild = h.Fail, h.currentBuild
 local t_insert, t_sort, s_format = table.insert, table.sort, string.format
 
 -- PoB item slot -> the game's inventory id (PoB dev Data/InventorySlots.lua, game data)
 local INVENTORY_SLOTS = {
 	{ "Weapon 1", "Weapon1", 0 }, { "Weapon 2", "Offhand1", 0 },
 	{ "Weapon 1 Swap", "Weapon2", 0 }, { "Weapon 2 Swap", "Offhand2", 0 },
+	{ "Weapon 1 Set 3", "Weapon3", 0 }, { "Weapon 2 Set 3", "Offhand3", 0 },
 	{ "Helmet", "Helm1", 0 }, { "Body Armour", "BodyArmour1", 0 }, { "Gloves", "Gloves1", 0 },
 	{ "Boots", "Boots1", 0 }, { "Amulet", "Amulet1", 0 }, { "Ring 1", "Ring1", 0 }, { "Ring 2", "Ring2", 0 },
 	{ "Ring 3", "Ring3", 0 }, { "Belt", "Belt1", 0 },
@@ -23,16 +24,7 @@ local INVENTORY_SLOTS = {
 	{ "Charm 1", "Flask1", 2 }, { "Charm 2", "Flask1", 3 }, { "Charm 3", "Flask1", 4 },
 }
 
--- Released PoB tree data has no PassiveSkills ids; a newer PoB sets node.stringId itself. Otherwise use the
--- table generated from PoB dev (tools/gen_passive_ids.py), loaded on first use.
-local passiveIdTable
-local function passiveIdsFor(treeVersion)
-	if passiveIdTable == nil then
-		local chunk = loadfile(bridge.scriptDir .. "/PoBMCP/PassiveIds.lua")
-		passiveIdTable = chunk and chunk() or false
-	end
-	return passiveIdTable and passiveIdTable[treeVersion]
-end
+
 
 -- The markup uses { } as delimiters, so braces in the text itself would break it. PoB colour codes go too.
 local function plainText(s)
@@ -63,7 +55,6 @@ end
 ---------------------------------------------------------------------------
 
 local function exportPassives(spec, notes, stats)
-	local idMap = passiveIdsFor(spec.treeVersion)
 	local nodeIds = {}
 	for nodeId, node in pairs(spec.allocNodes) do
 		if type(nodeId) == "number" and nodeId < 65536 -- cluster subgraph nodes aren't in PassiveSkills
@@ -76,8 +67,12 @@ local function exportPassives(spec, notes, stats)
 	local out, missing = {}, 0
 	for _, nodeId in ipairs(nodeIds) do
 		local node = spec.allocNodes[nodeId]
-		local id = node.stringId or (idMap and idMap[nodeId])
-		if not id then
+		-- PoB 0.25.0's 1_0 tree data carries the node's display name as stringId (no PassiveSkills ids yet);
+		-- a name is not an id the game's PassiveSkills table has, so treat it like a missing id
+		-- (compare with the tree's own node: an attribute choice replaces the allocated node's name)
+		local base = spec.tree.nodes[nodeId] or node
+		local id = node.stringId
+		if not id or id == base.dn or id == node.dn then
 			missing = missing + 1
 		else
 			local text = {}
@@ -94,18 +89,18 @@ local function exportPassives(spec, notes, stats)
 			else
 				t_insert(out, {
 					id = id,
-					weapon_set = (weaponSet and weaponSet ~= 0) and weaponSet or nil,
+					-- PoB's allocMode, as PoB's own exporter writes it: 1..3 = weapon set I..III
+					weapon_set = (weaponSet and weaponSet > 0) and weaponSet or nil,
 					additional_text = #text > 0 and table.concat(text, "\n") or nil,
 				})
 			end
 		end
 	end
 	if missing > 0 then
-		if not idMap then
-			Fail("UNSUPPORTED_TREE", s_format("the tree '%s' uses tree version %s, which has no Path of Exile 2 passive ids; "
-				.. "convert it to the current tree version in PoB first", spec.title or "Default", tostring(spec.treeVersion)))
-		end
-		t_insert(stats.warnings, s_format("%d allocated passive(s) have no game id and were left out", missing))
+		Fail("UNSUPPORTED_TREE", s_format("the tree '%s' (tree version %s) has no Path of Exile 2 passive ids for %d "
+			.. "passives in this Path of Building's data, so the game could not show them. Export without passives "
+			.. "(parts=[\"skills\",\"gear\"]) or wait for a Path of Building update with the game's passive ids",
+			spec.title or "Default", tostring(spec.treeVersion), missing))
 	end
 	stats.passives = #out
 	return out
@@ -371,8 +366,8 @@ local function combineStages(stages, meta)
 		local runs = runsOf(stages, 1, #stages, function(stage)
 			local res = {}
 			for _, e in ipairs(stage.data.passives or {}) do
-				local ws = type(e) == "table" and e.weapon_set or 0
-				t_insert(res, { key = entryId(e) .. "\0" .. ws .. "\0" .. (entryText(e) or ""), value = e })
+				local ws = type(e) == "table" and e.weapon_set or -1
+				t_insert(res, 				{ key = entryId(e) .. "\0" .. ws .. "\0" .. (entryText(e) or ""), value = e })
 			end
 			return res
 		end)

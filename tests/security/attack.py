@@ -35,6 +35,13 @@ def raw(payload: bytes, read=True, timeout=5.0):
     """Send raw bytes; return (reply or None, closed_by_server)."""
     s = socket.create_connection(("127.0.0.1", PORT), timeout=timeout)
     try:
+        # The challenge is not a JSON response; raw payloads below do not answer it.
+        challenge = b""
+        while not challenge.endswith(b"\n"):
+            part = s.recv(1)
+            if not part:
+                return None, True
+            challenge += part
         s.sendall(payload)
         if not read:
             return None, False
@@ -72,10 +79,10 @@ def authed(cmd, args=None, timeout=60):
 print("== A. Unauthenticated protocol abuse")
 
 reply, closed = raw(b'{"id":1,"cmd":"ping"}\n')
-report("SAFE" if reply is None and closed else "VULN", "request without token is dropped", repr(reply)[:80])
+report("SAFE" if reply is None and closed else "VULN", "request without challenge response is dropped", repr(reply)[:80])
 
-reply, closed = raw(json.dumps({"id": 1, "token": "x" * 64, "cmd": "state"}).encode() + b"\n")
-report("SAFE" if reply is None and closed else "VULN", "wrong token is dropped", repr(reply)[:80])
+reply, closed = raw(b"CLIENT " + b"0" * 32 + b" " + b"0" * 64 + b"\n")
+report("SAFE" if reply is None and closed else "VULN", "invalid challenge response is dropped", repr(reply)[:80])
 
 reply, closed = raw(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\r\n"
                     + json.dumps({"cmd": "state", "token": "guess"}).encode() + b"\n")
@@ -84,7 +91,7 @@ report("SAFE" if reply is None else "VULN", "browser-style HTTP POST gets no ans
 reply, closed = raw(b"\x00\xff\xfe garbage \x01\n")
 report("SAFE" if reply is None and alive() else "VULN", "binary garbage is dropped and bridge survives")
 
-# Deeply nested JSON: dkjson recursion before any pcall / token check
+# Deeply nested JSON: nesting is rejected before the decoder reaches PoB.
 deep = b"[" * 200000 + b"]" * 200000 + b"\n"
 try:
     raw(deep, timeout=15)

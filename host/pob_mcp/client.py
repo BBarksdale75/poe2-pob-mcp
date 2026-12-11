@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -60,7 +63,42 @@ class BridgeClient:
     def _connect(self, timeout: float = 2.0) -> socket.socket:
         sock = socket.create_connection(("127.0.0.1", PORT), timeout=timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return sock
+        try:
+            sock.settimeout(10)
+            challenge = self._read_protocol_line(sock).decode("ascii")
+            prefix, server_nonce = challenge.split(" ", 1)
+            if prefix != "CHALLENGE" or len(server_nonce) != 64:
+                raise ValueError("invalid bridge challenge")
+            bytes.fromhex(server_nonce)
+            token = read_token().encode("ascii")
+            client_nonce = secrets.token_hex(16)
+            client_mac = hmac.new(token, f"client|{server_nonce}|{client_nonce}".encode("ascii"),
+                                  hashlib.sha256).hexdigest()
+            sock.sendall(f"CLIENT {client_nonce} {client_mac}\n".encode("ascii"))
+            reply = self._read_protocol_line(sock).decode("ascii")
+            prefix, server_mac = reply.split(" ", 1)
+            expected = hmac.new(token, f"server|{server_nonce}|{client_nonce}".encode("ascii"),
+                                hashlib.sha256).hexdigest()
+            if prefix != "SERVER" or not hmac.compare_digest(server_mac, expected):
+                raise ValueError("bridge authentication failed")
+            sock.settimeout(timeout)
+            return sock
+        except (OSError, UnicodeError, ValueError, IndexError):
+            sock.close()
+            raise OSError("bridge authentication failed") from None
+
+    def _read_protocol_line(self, sock: socket.socket) -> bytes:
+        chunks = []
+        total = 0
+        while total < 64 * 1024:
+            chunk = sock.recv(1)
+            if not chunk:
+                raise ConnectionError("bridge closed during authentication")
+            if chunk == b"\n":
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += 1
+        raise ValueError("bridge authentication line too long")
 
     def _launch_pob(self) -> None:
         running = pob_processes()
@@ -116,8 +154,8 @@ class BridgeClient:
                 sock = self._ensure_connected()
                 self._next_id += 1
                 req_id = self._next_id
-                line = json.dumps({"id": req_id, "token": read_token(), "cmd": cmd,
-                                   "args": {k: v for k, v in (args or {}).items() if v is not None}})
+                line = json.dumps({"id": req_id, "cmd": cmd,
+                                  "args": {k: v for k, v in (args or {}).items() if v is not None}})
                 try:
                     sock.settimeout(timeout)
                     sock.sendall(line.encode("utf-8") + b"\n")
